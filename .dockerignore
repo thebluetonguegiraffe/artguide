@@ -1,0 +1,44 @@
+# Docker build context is the repo root (api/docker-compose.yml and
+# dashboard_reflex/docker-compose.yml both set `context: ..`), so this is where
+# BuildKit looks. A .dockerignore inside api/ or dashboard_reflex/ is ignored
+# unless the context points at that subdirectory, which neither does.
+
+# Python / uv -- regenerated inside the image, never from host state.
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# VCS and editor state.
+.git/
+.gitignore
+.vscode/
+.claude/
+.idea/
+*.swp
+
+# NOTE: .env is intentionally NOT excluded. dashboard_reflex/Dockerfile bakes
+# it into the image with `COPY .env .` (needed because reflex compiles the
+# frontend bundle at build time and needs the env vars then). The api Dockerfile
+# doesn't COPY .env -- it reads it at runtime from compose env_file -- so this
+# is a no-op for that build.
+
+# Logs and runtime scratch.
+logs/
+tmp/
+*.log
+
+# Benchmarks and generated datasets -- not shipped.
+benchmarks/
+dags/
+
+# TTS models and images are mounted as volumes at runtime (see api/
+# docker-compose.yml and dashboard_reflex/docker-compose.yml), so they do not
+# belong in the image.
+tts/models/
+img/
+tmp/
+
+# Alternate deploy target -- the api/ image doesn't need dashboard code and
+# vice versa, but each build does need the shared src/, so keep those scoped
+# exclusions in the per-service Dockerfile rather than here.
