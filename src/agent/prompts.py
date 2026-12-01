@@ -43,24 +43,24 @@ class Prompts:
     )
 
     ART_IDENTIFICATION_PROMPT = (
-        "Your task is to analyze an image of a painting and identify the artwork.\n"
-        "\nFollow these rules strictly:\n"
-        "   1. Use the specified language ({language}):"
-        "   2. Identify the artwork only if you are reasonably confident.\n"
-        "   3. If any information is uncertain, use null instead of guessing.\n"
-        "   4. Return **only** a valid JSON object — no explanations, no text outside the JSON.\n\n"  # noqa
-        "   5. Limit the description to a maximum of {n_words} words"
-        "Once the painting is recognized you must: "
-        "In the specified language ({language}):\n"
-        "   1. Write a concise and engaging description of the artwork'.\n"
+        "Your task is to analyze an image of a painting and identify the artwork.\n\n"
+        "{clip_evidence_block}"
+        "Follow these rules strictly:\n"
+        "   1. Look at the image yourself before deciding. If evidence candidates are listed above, treat them as leads to verify against the image, not answers to confirm blindly.\n"  # noqa
+        "   2. Identify the artwork only if you are reasonably confident. If any information is uncertain, use null instead of guessing.\n"  # noqa
+        "   3. Recognizing the artist's style is not the same as identifying the specific piece -- do not fabricate a plausible-sounding title you cannot confirm from the image.\n"  # noqa
+        "   4. Use the specified language ({language}).\n"
+        "   5. Return **only** a valid JSON object -- no explanations, no text outside the JSON.\n\n"  # noqa
+        "Once the painting is recognized you must, in the specified language ({language}):\n"
+        "   1. Write a concise and engaging description of the artwork.\n"
         "   2. Include relevant details about its historical context, artistic style, and significance.\n"  # noqa
         "   3. Limit the description to a maximum of {n_words} words.\n"
         "   4. Do not use asterisks, underscores, or any formatting symbols; the description must consist only of plain text.\n"  # noqa
         "   5. Include commas and full breaks to ensure the description is easily interpreted by a text-to-speech model.\n"  # noqa
-        "   6. Specify the museum where the painting is exposed "
-        "   7. Specify the year the painting was created."
-        "   8. Specify the artist"
-        "\n\nRespond with a single JSON object with exactly these keys: "
+        "   6. Specify the museum where the painting is exposed.\n"
+        "   7. Specify the year the painting was created.\n"
+        "   8. Specify the artist.\n"
+        "\nRespond with a single JSON object with exactly these keys: "
         '"title", "artist", "year", "museum", "description". '
         'Use null for any value you cannot determine, including "title" when the image '
         "is not a painting."

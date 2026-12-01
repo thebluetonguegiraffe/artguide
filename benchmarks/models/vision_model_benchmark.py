@@ -1,17 +1,16 @@
 import base64
 import json
 import logging
-import os
 import random
 import string
 import time
 from typing import Dict, List
 
 from dotenv import load_dotenv
-from langchain.chat_models import init_chat_model
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from benchmarks.models.generate_dataset import load_eval_set
+from src.agent.model_factory import build_chat_model
 from src.agent.prompts import Prompts
 from src.agent.tools.llm_tools import ChatArtworkInfo, _describe_api_error, _is_transient
 
@@ -30,9 +29,12 @@ MODEL_ATTEMPTS = 2
 MODEL_RETRY_WAIT = 2  # seconds, multiplied by the attempt number
 
 VISION_MODELS = [
-    {"model": "ministral-8b-2512", "provider": "mistralai"},
-    {"model": "mistral-small-2603", "provider": "mistralai"},
-    {"model": "qwen/qwen3.6-27b", "provider": "groq"},
+    {
+        "provider": "google_genai",
+        "model": "gemini-3.5-flash-lite",
+        "api_key_env": "GEMINI_API_KEY",
+        "structured_output_method": "function_calling",
+    },
 ]
 
 
@@ -73,44 +75,12 @@ def is_match(returned_title: str, expected_title: str) -> bool:
     return a == b or _plural_variant(a, b)
 
 
-def build_vision_llm(candidate: Dict):
-    """Returns (vision_llm, structured_output_method) for one candidate model.
-
-    Deliberately does NOT construct an LLMTools instance: LLMTools.identify_artwork
-    now runs a two-model blind+judge ensemble (3+ calls per image), which measures
-    the ensemble's behavior, not a single model's own identification quality. This
-    benchmark wants the latter, so it talks to the model directly instead.
+def identify_artwork_raw(spec, image_path: str) -> Dict:
+    """Single raw identification call matching production's deep-search single
+    path. Reuses Prompts/ChatArtworkInfo straight from production so the
+    benchmark stays in sync if the prompt changes.
     """
-    provider = candidate["provider"]
-    if provider == "groq":
-        vision_llm = init_chat_model(
-            model=candidate["model"],
-            model_provider="openai",
-            api_key=os.environ["GROQ_API_KEY"],
-            base_url="https://api.groq.com/openai/v1",
-            reasoning_effort="none",
-        )
-        return vision_llm, "json_mode"
-    elif provider == "mistralai":
-        vision_llm = init_chat_model(
-            model=candidate["model"],
-            model_provider="mistralai",
-            api_key=os.environ["MISTRAL_API_KEY"],
-        )
-        return vision_llm, "json_schema"
-    else:
-        raise ValueError(f"Unknown provider: {provider!r}")
-
-
-def identify_artwork_raw(vision_llm, structured_output_method: str, image_path: str) -> Dict:
-    """Single raw identification call, same prompt/schema production uses, no
-    ensemble machinery -- this is what LLMTools.identify_artwork used to be
-    before it grew into the blind+judge pipeline. Reuses Prompts/ChatArtworkInfo
-    straight from production so the benchmark stays in sync if the prompt changes.
-    """
-    llm_artwork_info = vision_llm.with_structured_output(
-        ChatArtworkInfo, method=structured_output_method
-    )
+    llm_artwork_info = spec.structured(ChatArtworkInfo)
 
     with open(image_path, "rb") as img:
         image_b64 = base64.b64encode(img.read()).decode("utf-8")
@@ -120,7 +90,7 @@ def identify_artwork_raw(vision_llm, structured_output_method: str, image_path: 
     }
 
     prompt = Prompts.ART_IDENTIFICATION_PROMPT.format(
-        language=LANGUAGE_MAPPER[LANGUAGE], n_words=N_WORDS, candidate_hint=""
+        language=LANGUAGE_MAPPER[LANGUAGE], n_words=N_WORDS, clip_evidence_block=""
     )
     messages = [
         SystemMessage(content=Prompts.SYSTEM_GUIDELINES),
@@ -143,7 +113,7 @@ def identify_artwork_raw(vision_llm, structured_output_method: str, image_path: 
 
 def evaluate_model(candidate: Dict, eval_set: List[Dict]) -> Dict:
     label = f"{candidate['provider']}/{candidate['model']}"
-    vision_llm, structured_output_method = build_vision_llm(candidate)
+    spec = build_chat_model(candidate)
 
     hard_errors = (
         0  # provider/parsing exception, not recovered by identify_artwork_raw's own retries
@@ -155,9 +125,7 @@ def evaluate_model(candidate: Dict, eval_set: List[Dict]) -> Dict:
 
     for i, item in enumerate(eval_set, 1):
         try:
-            painting = identify_artwork_raw(
-                vision_llm, structured_output_method, item["image_path"]
-            )
+            painting = identify_artwork_raw(spec, item["image_path"])
         except Exception as exc:
             hard_errors += 1
             print(f"  [{label}] [{i}/{len(eval_set)}] ERROR: {exc}")

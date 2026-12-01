@@ -15,7 +15,10 @@ logger = logging.getLogger(__name__)
 class APITools:
 
     def __init__(self, base_url: str):
-        self.base_url = base_url
+        # Strip trailing slash so f"{base_url}/search" never becomes "//search"
+        # -- FastAPI's router treats "//search" as a 404, so this silently
+        # killed every call when the configured URL happened to end in "/".
+        self.base_url = base_url.rstrip("/")
 
     @staticmethod
     def _parse(response, endpoint: str):

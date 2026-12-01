@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Union
 from concurrent.futures import ThreadPoolExecutor
 
 from src.agent.prompts import Prompts
+from src.agent.model_factory import ModelSpec
 from langchain_core.messages import HumanMessage, SystemMessage
 
 logging.basicConfig(
@@ -65,62 +66,121 @@ class LLMTools:
 
     def __init__(
         self,
-        description_model,
-        first_vision_model,
-        second_vision_model,
-        judge_model,
-        structured_output_method: str = "json_mode",
+        vision: ModelSpec,
+        description: ModelSpec,
+        judge_ensemble: bool = False,
+        first_vision: Optional[ModelSpec] = None,
+        second_vision: Optional[ModelSpec] = None,
+        judge: Optional[ModelSpec] = None,
     ):
-        self.description_model = description_model
-        self.first_vision_model = first_vision_model or description_model
-        self.second_vision_model = second_vision_model or description_model
-        self.judge_model = judge_model or description_model
+        self.vision = vision
+        self.description = description
+        self.judge_ensemble = judge_ensemble
+        # Ensemble members default to the single vision model when left unset.
+        self.first_vision = first_vision or vision
+        self.second_vision = second_vision or vision
+        self.judge = judge or vision
 
         self.prompts = Prompts
-        self.structured_output_method = structured_output_method
+
+    # ---------- public API ----------
 
     def identify_artwork(
         self, image_path: str, language: str, n_words: int, candidates: List[Dict] = None
     ) -> Dict:
-        """Identifies painting via two independent blind LLM opinions plus CLIP's
-        own candidate (when available), arbitrated by a judge call over anonymized
-        options. Neither blind model ever sees the other's answer or CLIP's hint --
-        that anchoring is exactly what we're avoiding here."""
+        """Deep-search identification. Single vision call by default; falls back
+        to the two-blind-opinions + judge ensemble when `judge_ensemble` is
+        enabled in config."""
 
-        first_model_inference = self.first_vision_model.with_structured_output(
-            ChatArtworkInfo, method=self.structured_output_method
+        image_content = self._load_image_content(image_path)
+        clip_evidence_block = self._format_clip_evidence(candidates)
+
+        if self.judge_ensemble:
+            result = self._identify_with_judge(
+                image_content=image_content,
+                clip_evidence_block=clip_evidence_block,
+                language=language,
+                n_words=n_words,
+            )
+        else:
+            result = self._identify_single(
+                image_content=image_content,
+                clip_evidence_block=clip_evidence_block,
+                language=language,
+                n_words=n_words,
+            )
+
+        logger.info(f"Identified: title={result['title']!r} artist={result['artist']!r}")
+        return result
+
+    def enrich_painting(self, title: str, language: str, n_words: int) -> Dict:
+        """Text-only description for a painting already identified via CLIP."""
+
+        logger.info(f"Generating description: {title}")
+        inference = self.description.structured(ChatArtworkInfo)
+
+        prompt = self.prompts.DESCRIPTION_GENERATION.format(
+            language=language, n_words=n_words, title=title
         )
-        second_model_inference = self.second_vision_model.with_structured_output(
-            ChatArtworkInfo, method=self.structured_output_method
+        response = inference.invoke(
+            [SystemMessage(content=self.prompts.SYSTEM_GUIDELINES), HumanMessage(content=prompt)]
         )
+        return response.to_dict()
 
-        with open(image_path, "rb") as img:
-            image_b64 = base64.b64encode(img.read()).decode("utf-8")
+    # ---------- deep-search paths ----------
 
-        image_content = {
-            "type": "image_url",
-            "image_url": {"url": "data:image/jpeg;base64," + image_b64},
-        }
+    def _identify_single(
+        self,
+        image_content: Dict,
+        clip_evidence_block: str,
+        language: str,
+        n_words: int,
+    ) -> Dict:
+        inference = self.vision.structured(ChatArtworkInfo)
+        prompt = self.prompts.ART_IDENTIFICATION_PROMPT.format(
+            language=self.LANGUAGE_MAPPER[language],
+            n_words=n_words,
+            clip_evidence_block=clip_evidence_block,
+        )
+        messages = [
+            SystemMessage(content=self.prompts.SYSTEM_GUIDELINES),
+            HumanMessage(content=[{"type": "text", "text": prompt}, image_content]),
+        ]
+        return self._invoke_with_retry(inference, messages, label="vision_model")
 
-        logger.info(f"Deep analysis on image: {image_path} ({len(image_b64) / 1e6:.2f}MB base64)")
+    def _identify_with_judge(
+        self,
+        image_content: Dict,
+        clip_evidence_block: str,
+        language: str,
+        n_words: int,
+    ) -> Dict:
+        """Two independent blind opinions arbitrated by a judge. Neither blind
+        model sees the other's answer or CLIP's hint -- the judge integrates
+        everything over anonymized options."""
+
+        first_inference = self.first_vision.structured(ChatArtworkInfo)
+        second_inference = self.second_vision.structured(ChatArtworkInfo)
+        judge_inference = self.judge.structured(ChatArtworkInfo)
 
         blind_prompt = self.prompts.ART_IDENTIFICATION_PROMPT.format(
             language=self.LANGUAGE_MAPPER[language],
             n_words=n_words,
+            clip_evidence_block="",
         )
         blind_messages = [
             SystemMessage(content=self.prompts.SYSTEM_GUIDELINES),
             HumanMessage(content=[{"type": "text", "text": blind_prompt}, image_content]),
         ]
 
-        # The two blind calls are independent network requests -- run them
-        # concurrently so wall-clock cost is bounded by the slower one, not the sum.
+        # Independent network requests -- run concurrently so wall-clock cost
+        # is bounded by the slower one, not the sum.
         with ThreadPoolExecutor(max_workers=2) as executor:
             first_future = executor.submit(
-                self._invoke_blind, blind_messages, first_model_inference, "first_vision_model"
+                self._invoke_with_retry, first_inference, blind_messages, "first_vision_model"
             )
             second_future = executor.submit(
-                self._invoke_blind, blind_messages, second_model_inference, "second_vision_model"
+                self._invoke_with_retry, second_inference, blind_messages, "second_vision_model"
             )
             first_result = first_future.result()
             second_result = second_future.result()
@@ -138,32 +198,6 @@ class LLMTools:
             for letter, opt in zip(string.ascii_uppercase, options)
         )
 
-        clip_evidence_block = ""
-        if candidates:
-            lines = []
-            for candidate in candidates:
-                if not candidate.get("title"):
-                    continue
-                artist_clause = (
-                    f", artist: {candidate['artist']!r}" if candidate.get("artist") else ""
-                )
-                score = candidate.get("score")
-                score_clause = (
-                    f", visual similarity score: {score:.3f}" if score is not None else ""
-                )
-                lines.append(f"  - title: {candidate['title']!r}{artist_clause}{score_clause}")
-
-            if lines:
-                clip_evidence_block = (
-                    "Additional evidence -- visual similarity search against the indexed "
-                    "artwork database (vector-similarity matches, not model opinions):\n"
-                    + "\n".join(lines)
-                    + "\n\n"
-                )
-                logger.info(
-                    f"Including {len(lines)} CLIP evidence candidate(s) in judge prompt: {lines}"
-                )
-
         judge_prompt = self.prompts.ART_IDENTIFICATION_JUDGE_PROMPT.format(
             language=self.LANGUAGE_MAPPER[language],
             n_words=n_words,
@@ -174,49 +208,53 @@ class LLMTools:
             SystemMessage(content=self.prompts.SYSTEM_GUIDELINES),
             HumanMessage(content=[{"type": "text", "text": judge_prompt}, image_content]),
         ]
+        return self._invoke_with_retry(judge_inference, judge_messages, label="judge_model")
 
-        for attempt in range(1, self.MODEL_ATTEMPTS + 1):
-            try:
-                response = first_model_inference.invoke(judge_messages)
-                break
-            except Exception as exc:
-                logger.error(
-                    f"Judge identification failed "
-                    f"(attempt {attempt}/{self.MODEL_ATTEMPTS}): {_describe_api_error(exc)}"
-                )
-                if attempt == self.MODEL_ATTEMPTS or not _is_transient(exc):
-                    raise
-                time.sleep(self.MODEL_RETRY_WAIT * attempt)
+    # ---------- helpers ----------
 
-        result = response.to_dict()
-        logger.info(f"Identified: title={result['title']!r} artist={result['artist']!r}")
-        return result
+    def _load_image_content(self, image_path: str) -> Dict:
+        with open(image_path, "rb") as img:
+            image_b64 = base64.b64encode(img.read()).decode("utf-8")
+        logger.info(f"Deep analysis on image: {image_path} ({len(image_b64) / 1e6:.2f}MB base64)")
+        return {
+            "type": "image_url",
+            "image_url": {"url": "data:image/jpeg;base64," + image_b64},
+        }
 
-    def enrich_painting(self, title: str, language: str, n_words: int) -> str:
-        """Generates painting description and enriches painting info"""
-
-        logger.info(f"Generating description: {title}")
-        llm_artwork_info = self.description_model.with_structured_output(ChatArtworkInfo)
-
-        prompt = self.prompts.DESCRIPTION_GENERATION.format(
-            language=language, n_words=n_words, title=title
+    def _format_clip_evidence(self, candidates: Optional[List[Dict]]) -> str:
+        if not candidates:
+            return ""
+        lines = []
+        for candidate in candidates:
+            if not candidate.get("title"):
+                continue
+            artist_clause = (
+                f", artist: {candidate['artist']!r}" if candidate.get("artist") else ""
+            )
+            score = candidate.get("score")
+            score_clause = (
+                f", visual similarity score: {score:.3f}" if score is not None else ""
+            )
+            lines.append(f"  - title: {candidate['title']!r}{artist_clause}{score_clause}")
+        if not lines:
+            return ""
+        logger.info(f"Including {len(lines)} CLIP evidence candidate(s): {lines}")
+        return (
+            "Evidence candidates -- visual similarity search against the indexed "
+            "artwork database (vector-similarity matches, not opinions):\n"
+            + "\n".join(lines)
+            + "\n\n"
         )
 
-        response = llm_artwork_info.invoke(
-            [SystemMessage(content=self.prompts.SYSTEM_GUIDELINES), HumanMessage(content=prompt)]
-        )
-
-        return response.to_dict()
-
-    def _invoke_blind(self, blind_messages: List, model_inference: Any, model_label: str) -> Dict:
+    def _invoke_with_retry(self, inference: Any, messages: List, label: str) -> Dict:
         for attempt in range(1, self.MODEL_ATTEMPTS + 1):
             try:
-                response = model_inference.invoke(blind_messages)
+                response = inference.invoke(messages)
                 return response.to_dict()
             except Exception as exc:
                 logger.error(
-                    f"{model_label} identification failed "
-                    f"(attempt {attempt}/{self.MODEL_ATTEMPTS}): {_describe_api_error(exc)}"
+                    f"{label} failed (attempt {attempt}/{self.MODEL_ATTEMPTS}): "
+                    f"{_describe_api_error(exc)}"
                 )
                 if attempt == self.MODEL_ATTEMPTS or not _is_transient(exc):
                     raise
