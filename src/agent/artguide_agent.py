@@ -1,17 +1,16 @@
 import base64
-import os
 import time
 from dotenv import load_dotenv
 
 from typing import Any, Generator, TypedDict, List, Dict
-from langchain.chat_models import init_chat_model
 
 from langgraph.graph import StateGraph, START, END
 
+from src.agent.model_factory import build_chat_model
 from src.agent.tools.api_tools import APITools
 from src.agent.tools.base_tools import BaseTools
 from src.agent.tools.llm_tools import LLMTools
-from config import api_config
+from config import api_config, llm_config
 
 
 class State(TypedDict):
@@ -32,29 +31,42 @@ class ArtGuide:
 
     def __init__(self, config: Dict):
 
-        self.mistral_2603_llm = init_chat_model(
-            model="mistral-small-2603",
-            model_provider="mistralai",
-            api_key=os.environ["MISTRAL_API_KEY"],
-        )
-        self.mistral_8b_2512_llm = init_chat_model(
-            model="ministral-8b-2512",
-            model_provider="mistralai",
-            api_key=os.environ["MISTRAL_API_KEY"],
-        )
         # Configuration
         self.language = config["language"]
         self.speaker = config["speaker"]
         self.n_words = self.DURATION_TO_NUM_WORDS[config["duration"]]
 
+        # LLM models built from config.llm_config -- swap provider/model there
+        # rather than editing this file.
+        vision = build_chat_model(llm_config["vision"])
+        description = build_chat_model(llm_config["description"])
+        judge_cfg = llm_config.get("judge_ensemble") or {}
+        judge_enabled = bool(judge_cfg.get("enabled"))
+        first_vision = (
+            build_chat_model(judge_cfg["first_vision"])
+            if judge_enabled and judge_cfg.get("first_vision")
+            else None
+        )
+        second_vision = (
+            build_chat_model(judge_cfg["second_vision"])
+            if judge_enabled and judge_cfg.get("second_vision")
+            else None
+        )
+        judge = (
+            build_chat_model(judge_cfg["judge"])
+            if judge_enabled and judge_cfg.get("judge")
+            else None
+        )
+
         # Tools
         api_url = api_config["url"]
         self.llm_tools = LLMTools(
-            description_model=self.mistral_2603_llm,
-            first_vision_model=self.mistral_8b_2512_llm,
-            second_vision_model=self.mistral_2603_llm,
-            judge_model=self.mistral_2603_llm,
-            structured_output_method="json_schema",
+            vision=vision,
+            description=description,
+            judge_ensemble=judge_enabled,
+            first_vision=first_vision,
+            second_vision=second_vision,
+            judge=judge,
         )
         self.api_tools = APITools(api_url)
         self.utils = BaseTools()

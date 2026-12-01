@@ -1,17 +1,16 @@
 import base64
 import json
 import logging
-import os
 import random
 import time
 from typing import Dict, List, Optional
 
 from dotenv import load_dotenv
-from langchain.chat_models import init_chat_model
 
 from benchmarks.models.generate_dataset import load_eval_set
-from config import api_config
+from config import api_config, llm_config
 from src.agent.artguide_agent import ArtGuide  # reuse its thresholds, don't duplicate them
+from src.agent.model_factory import build_chat_model
 from src.agent.tools.api_tools import APITools
 from src.agent.tools.base_tools import BaseTools
 from src.agent.tools.llm_tools import LLMTools
@@ -39,22 +38,32 @@ def build_tools():
     """Mirrors ArtGuide.__init__ exactly: same models, same roles, same
     thresholds (pulled from the class itself, not copy-pasted, so this stays in
     sync automatically if SCORE_THRESHOLD/SUGGESTION_THRESHOLD get retuned)."""
-    mistral_2603_llm = init_chat_model(
-        model="mistral-small-2603",
-        model_provider="mistralai",
-        api_key=os.environ["MISTRAL_API_KEY"],
+    vision = build_chat_model(llm_config["vision"])
+    description = build_chat_model(llm_config["description"])
+    judge_cfg = llm_config.get("judge_ensemble") or {}
+    judge_enabled = bool(judge_cfg.get("enabled"))
+    first_vision = (
+        build_chat_model(judge_cfg["first_vision"])
+        if judge_enabled and judge_cfg.get("first_vision")
+        else None
     )
-    mistral_8b_2512_llm = init_chat_model(
-        model="ministral-8b-2512",
-        model_provider="mistralai",
-        api_key=os.environ["MISTRAL_API_KEY"],
+    second_vision = (
+        build_chat_model(judge_cfg["second_vision"])
+        if judge_enabled and judge_cfg.get("second_vision")
+        else None
+    )
+    judge = (
+        build_chat_model(judge_cfg["judge"])
+        if judge_enabled and judge_cfg.get("judge")
+        else None
     )
     llm_tools = LLMTools(
-        description_model=mistral_2603_llm,
-        first_vision_model=mistral_8b_2512_llm,
-        second_vision_model=mistral_2603_llm,
-        judge_model=mistral_2603_llm,
-        structured_output_method="json_schema",
+        vision=vision,
+        description=description,
+        judge_ensemble=judge_enabled,
+        first_vision=first_vision,
+        second_vision=second_vision,
+        judge=judge,
     )
     api_tools = APITools(api_config["url"])
     utils = BaseTools()
